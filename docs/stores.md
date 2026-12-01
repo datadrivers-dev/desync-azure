@@ -9,7 +9,7 @@
 | Use as cache | yes | yes | yes | yes | yes | no | yes | yes |
 | Prune | yes | yes | yes | no | yes | no | yes | no |
 | Verify | yes | no | no | no | no | no | no | no |
-| Store indexes | yes | yes | yes | yes | yes | no | yes | no |
+| Store indexes | yes | yes | yes | yes | yes | no | yes | yes |
 
 ## Store Architecture
 
@@ -72,7 +72,7 @@ Compressed and uncompressed chunks can live in the same store and don't interfer
 
 ## Remote Indexes
 
-Indexes can be stored and retrieved from remote locations via SFTP, S3, GCS, HTTP, and OCI registries. Storing indexes remotely is optional and deliberately separate from chunk storage. While it's possible to store indexes in the same location as chunks in the case of SFTP, S3 and OCI registries, this should only be done in secured environments. The built-in HTTP chunk store (`chunk-server` command) can not be used as index server. Use the `index-server` command instead to start an index server that serves indexes and can optionally store them as well (with `-w`).
+Indexes can be stored and retrieved from remote locations via SFTP, S3, GCS, HTTP, OCI registries, and Azure Blob Storage. Storing indexes remotely is optional and deliberately separate from chunk storage. While it's possible to store indexes in the same location as chunks in the case of SFTP, S3, OCI registries, and Azure Blob Storage, this should only be done in secured environments. The built-in HTTP chunk store (`chunk-server` command) can not be used as index server. Use the `index-server` command instead to start an index server that serves indexes and can optionally store them as well (with `-w`).
 
 Using remote indexes, it is possible to use desync completely file-less. For example when wanting to share a large file with `mount-index`, one could read the index from an index store like this:
 

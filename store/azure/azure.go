@@ -28,9 +28,11 @@ var _ desync.WriteStore = Store{}
 
 // StoreBase holds the connection shared by Azure chunk and index stores.
 type StoreBase struct {
-	location string
-	client   *container.Client
-	prefix   string
+	location  string
+	client    *container.Client
+	prefix    string
+	opt       desync.StoreOptions
+	transport *http.Transport
 }
 
 // NewStoreBase initializes a container client for an azure+https location.
@@ -41,26 +43,11 @@ func NewStoreBase(location *url.URL, sasToken string) (StoreBase, error) {
 }
 
 func newStoreBase(location *url.URL, sasToken string, options *container.ClientOptions) (StoreBase, error) {
-	if location == nil {
-		return StoreBase{}, errors.New("Azure store location is required")
+	if err := ValidateLocation(location); err != nil {
+		return StoreBase{}, err
 	}
-	if location.Scheme != "azure+https" || location.Opaque != "" {
-		return StoreBase{}, errors.New("Azure store location must use azure+https")
-	}
-	if location.User != nil || location.RawQuery != "" || location.ForceQuery || location.Fragment != "" {
-		return StoreBase{}, errors.New("Azure store location must not contain credentials, a query, or a fragment")
-	}
-	endpoint, err := url.Parse("https://" + location.Host)
-	if err != nil || endpoint.Host != location.Host || endpoint.Hostname() == "" || endpoint.User != nil || endpoint.Path != "" || endpoint.RawQuery != "" || endpoint.Fragment != "" {
-		return StoreBase{}, errors.New("Azure store location must contain a valid endpoint")
-	}
-	if !strings.HasPrefix(location.Path, "/") {
-		return StoreBase{}, errors.New("Azure store location must contain a container name")
-	}
+	endpoint, _ := url.Parse("https://" + location.Host)
 	name, prefix, _ := strings.Cut(strings.TrimPrefix(location.Path, "/"), "/")
-	if !validContainerName(name) {
-		return StoreBase{}, errors.New("Azure store location must contain a valid container name")
-	}
 	prefix = strings.Trim(prefix, "/")
 	if prefix != "" {
 		prefix += "/"
@@ -83,6 +70,32 @@ func newStoreBase(location *url.URL, sasToken string, options *container.ClientO
 		return StoreBase{}, fmt.Errorf("failed to initialize Azure Blob client (%T)", err)
 	}
 	return StoreBase{location: location.String(), client: client, prefix: prefix}, nil
+}
+
+// ValidateLocation validates an Azure container and optional prefix without
+// contacting Azure or requiring credentials.
+func ValidateLocation(location *url.URL) error {
+	if location == nil {
+		return errors.New("Azure store location is required")
+	}
+	if location.Scheme != "azure+https" || location.Opaque != "" {
+		return errors.New("Azure store location must use azure+https")
+	}
+	if location.User != nil || location.RawQuery != "" || location.ForceQuery || location.Fragment != "" {
+		return errors.New("Azure store location must not contain credentials, a query, or a fragment")
+	}
+	endpoint, err := url.Parse("https://" + location.Host)
+	if err != nil || endpoint.Host != location.Host || endpoint.Hostname() == "" || endpoint.User != nil || endpoint.Path != "" || endpoint.RawQuery != "" || endpoint.Fragment != "" {
+		return errors.New("Azure store location must contain a valid endpoint")
+	}
+	if !strings.HasPrefix(location.Path, "/") {
+		return errors.New("Azure store location must contain a container name")
+	}
+	name, _, _ := strings.Cut(strings.TrimPrefix(location.Path, "/"), "/")
+	if !validContainerName(name) {
+		return errors.New("Azure store location must contain a valid container name")
+	}
+	return nil
 }
 
 func validContainerName(name string) bool {
@@ -109,13 +122,19 @@ func (s StoreBase) String() string {
 	return s.location
 }
 
+// Close releases idle connections used by the store.
+func (s StoreBase) Close() error {
+	if s.transport != nil {
+		s.transport.CloseIdleConnections()
+	}
+	return nil
+}
+
 // Store reads and writes chunks in an Azure Blob container.
 type Store struct {
 	StoreBase
-	opt        desync.StoreOptions
 	converters desync.Converters
 	extension  string
-	transport  *http.Transport
 }
 
 // NewStore initializes a chunk store. The SAS must grant the permissions
@@ -125,9 +144,17 @@ func NewStore(location *url.URL, sasToken string, opt desync.StoreOptions) (Stor
 	if err != nil {
 		return Store{}, err
 	}
-	tlsConfig, err := opt.TLSClientConfig()
+	base, err := newConfiguredStoreBase(location, sasToken, opt)
 	if err != nil {
 		return Store{}, err
+	}
+	return Store{StoreBase: base, converters: converters, extension: converters.StorageExtension()}, nil
+}
+
+func newConfiguredStoreBase(location *url.URL, sasToken string, opt desync.StoreOptions) (StoreBase, error) {
+	tlsConfig, err := opt.TLSClientConfig()
+	if err != nil {
+		return StoreBase{}, err
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.TLSClientConfig = tlsConfig
@@ -143,18 +170,11 @@ func NewStore(location *url.URL, sasToken string, opt desync.StoreOptions) (Stor
 	}
 	base, err := newStoreBase(location, sasToken, options)
 	if err != nil {
-		return Store{}, err
+		return StoreBase{}, err
 	}
-	return Store{
-		StoreBase: base, opt: opt, converters: converters,
-		extension: converters.StorageExtension(), transport: transport,
-	}, nil
-}
-
-// Close releases idle connections used by the store.
-func (s Store) Close() error {
-	s.transport.CloseIdleConnections()
-	return nil
+	base.opt = opt
+	base.transport = transport
+	return base, nil
 }
 
 func (s Store) nameFromID(id desync.ChunkID) string {
@@ -236,13 +256,24 @@ type chunkReadError struct{ error }
 
 func (e chunkReadError) Unwrap() error { return e.error }
 
-func (s Store) retry(operation func(context.Context) error) error {
+func (s StoreBase) retry(operation func(context.Context) error) error {
+	cancel, err := s.retryWithContext(operation)
+	if cancel != nil {
+		cancel()
+	}
+	return err
+}
+
+func (s StoreBase) retryWithContext(operation func(context.Context) error) (context.CancelFunc, error) {
 	for attempt := 0; ; attempt++ {
 		ctx, cancel := s.opt.ContextWithTimeout(context.Background())
 		err := operation(ctx)
+		if err == nil {
+			return cancel, nil
+		}
 		cancel()
-		if err == nil || attempt >= s.opt.ErrorRetry || !retryable(err) {
-			return err
+		if attempt >= s.opt.ErrorRetry || !retryable(err) {
+			return nil, err
 		}
 		time.Sleep(retryDelay(err, attempt+1, s.opt.ErrorRetryBaseInterval, time.Now()))
 	}

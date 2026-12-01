@@ -149,10 +149,12 @@ func TestRetryTransportFailures(t *testing.T) {
 			transport := &failingTransport{next: store.transport, failures: tt.failures}
 			location, err := url.Parse(store.String())
 			require.NoError(t, err)
-			store.StoreBase, err = newStoreBase(location, testSAS, &container.ClientOptions{
+			base, err := newStoreBase(location, testSAS, &container.ClientOptions{
 				ClientOptions: policy.ClientOptions{Transport: transport, Retry: policy.RetryOptions{MaxRetries: -1}},
 			})
 			require.NoError(t, err)
+			base.opt, base.transport = store.opt, store.transport
+			store.StoreBase = base
 			got, err := store.GetChunk(desync.NewChunk(data).ID())
 			if tt.success {
 				require.NoError(t, err)

@@ -78,7 +78,7 @@ func TestAzureStoreLocation(t *testing.T) {
 	require.NoError(t, s.Close())
 }
 
-func TestAzureLocationRejectsCredentialsAndUnsupportedIndexes(t *testing.T) {
+func TestAzureLocationRejectsCredentials(t *testing.T) {
 	oldCfg := cfg
 	cfg = Config{StoreOptions: map[string]desync.StoreOptions{
 		"azure+https://account.example/*":        {},
@@ -110,7 +110,7 @@ func TestAzureLocationRejectsCredentialsAndUnsupportedIndexes(t *testing.T) {
 			require.Error(t, err)
 			assert.NotContains(t, err.Error(), secret)
 			_, _, err = indexStoreFromLocation(location, opt)
-			require.ErrorContains(t, err, "index storage is not yet supported")
+			require.Error(t, err)
 			assert.NotContains(t, err.Error(), secret)
 		})
 	}
@@ -168,13 +168,13 @@ func TestAzureCLIPublishExtractAndCache(t *testing.T) {
 	location := "azure+https" + strings.TrimPrefix(server.URL, "https") + "/updates/chunks"
 	emptyLocation := "azure+https" + strings.TrimPrefix(server.URL, "https") + "/updates/empty"
 
-	// Unsupported index destinations must fail before uploading chunks.
+	// Invalid index destinations must fail before uploading chunks.
 	cmd := newMakeCommand(context.Background())
 	cmd.SetOut(io.Discard)
 	cmd.SetErr(io.Discard)
-	cmd.SetArgs([]string{"-s", location, "--trust-insecure", location + "/index.caibx", "testdata/blob1"})
+	cmd.SetArgs([]string{"-s", location, "--trust-insecure", "azure+https" + strings.TrimPrefix(server.URL, "https") + "/updates", "testdata/blob1"})
 	_, err := cmd.ExecuteC()
-	require.ErrorContains(t, err, "index storage is not yet supported")
+	require.ErrorContains(t, err, "container and index name")
 	fake.mu.Lock()
 	assert.Empty(t, fake.requests)
 	fake.mu.Unlock()
@@ -240,6 +240,79 @@ func TestAzureCLIPublishExtractAndCache(t *testing.T) {
 	fake.mu.Lock()
 	assert.Len(t, fake.requests, requests)
 	fake.mu.Unlock()
+}
+
+func TestAzureCLIRemoteIndex(t *testing.T) {
+	oldCfg, oldStderr := cfg, stderr
+	cfg, stderr = Config{}, io.Discard
+	t.Cleanup(func() { cfg, stderr = oldCfg, oldStderr })
+	t.Setenv("DESYNC_AZURE_SAS_TOKEN", fakeAzureSAS)
+	fake := &fakeAzureChunks{objects: make(map[string][]byte)}
+	server := httptest.NewTLSServer(fake)
+	t.Cleanup(server.Close)
+	base := "azure+https" + strings.TrimPrefix(server.URL, "https") + "/updates"
+	chunks := base + "/chunks"
+	index := base + "/release%20v1/nested%2Ffolder//index%20v1.caibx"
+
+	cmd := newMakeCommand(context.Background())
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(io.Discard)
+	cmd.SetArgs([]string{"-s", chunks, "--trust-insecure", "-n", "2", index, "testdata/blob1"})
+	_, err := cmd.ExecuteC()
+	require.NoError(t, err)
+	fake.mu.Lock()
+	assert.Contains(t, fake.objects, "/updates/release v1/nested/folder//index v1.caibx")
+	fake.mu.Unlock()
+
+	out := filepath.Join(t.TempDir(), "output")
+	extract := newExtractCommand(context.Background())
+	extract.SetOut(io.Discard)
+	extract.SetErr(io.Discard)
+	extract.SetArgs([]string{"-s", chunks, "--trust-insecure", "-n", "2", index, out})
+	_, err = extract.ExecuteC()
+	require.NoError(t, err)
+	actual, err := os.ReadFile(out)
+	require.NoError(t, err)
+	expected, err := os.ReadFile("testdata/blob1")
+	require.NoError(t, err)
+	assert.Equal(t, expected, actual)
+}
+
+func TestAzureIndexLocationValidation(t *testing.T) {
+	oldCfg := cfg
+	cfg = Config{}
+	t.Cleanup(func() { cfg = oldCfg })
+	t.Setenv("DESYNC_AZURE_SAS_TOKEN", fakeAzureSAS)
+	var opt cmdStoreOptions
+	cmd := newTestOptionsCommand(&opt)
+	_, err := cmd.ExecuteC()
+	require.NoError(t, err)
+	for _, location := range []string{
+		"azure+https://account.example",
+		"azure+https:///updates/index.caibx",
+		"azure+https://account.example/updates",
+		"azure+https://account.example/updates/",
+		"azure+https://account.example/updates/.",
+		"azure+https://account.example/updates/%2E%2E",
+		"azure+https://account.example/Invalid/index.caibx",
+	} {
+		t.Run(location, func(t *testing.T) {
+			require.Error(t, validateIndexLocation(location))
+			_, _, err := indexStoreFromLocation(location, opt)
+			require.Error(t, err)
+		})
+	}
+
+	location := "azure+https://account.example/updates/index.caibx"
+	t.Setenv("DESYNC_AZURE_SAS_TOKEN", "")
+	_, _, err = indexStoreFromLocation(location, opt)
+	require.ErrorContains(t, err, "DESYNC_AZURE_SAS_TOKEN")
+
+	t.Setenv("DESYNC_AZURE_SAS_TOKEN", fakeAzureSAS)
+	parent := "azure+https://account.example/updates/release%20v1"
+	cfg.StoreOptions = map[string]desync.StoreOptions{parent: {Encryption: true}}
+	_, _, err = indexStoreFromLocation(parent+"/index.caibx", opt)
+	require.ErrorContains(t, err, "encryption")
 }
 
 func TestAzureAsCache(t *testing.T) {

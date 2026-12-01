@@ -298,7 +298,12 @@ func readCaibxFile(location string, cmdOpt cmdStoreOptions) (c desync.Index, err
 // can't represent is worth catching before all that work rather than after.
 func validateIndexLocation(location string) error {
 	if isAzureLocation(location) {
-		return errors.New("index storage is not yet supported by Azure Blob stores")
+		if err := validateAzureStoreLocation(location); err != nil {
+			return err
+		}
+		loc, _ := url.Parse(location)
+		_, _, err := splitAzureIndexLocation(loc)
+		return err
 	}
 	loc, err := url.Parse(location)
 	if err != nil {
@@ -311,6 +316,28 @@ func validateIndexLocation(location string) error {
 		return oci.ValidateIndexName(path.Base(loc.Path))
 	}
 	return nil
+}
+
+func splitAzureIndexLocation(location *url.URL) (url.URL, string, error) {
+	parent := *location
+	escaped := location.EscapedPath()
+	separator := strings.LastIndex(escaped, "/")
+	if separator <= 0 || separator == len(escaped)-1 {
+		return parent, "", errors.New("Azure index location must include a container and index name")
+	}
+	parent.RawPath = escaped[:separator]
+	parent.Path, _ = url.PathUnescape(parent.RawPath)
+	name, _ := url.PathUnescape(escaped[separator+1:])
+	if name == "" || name == "." || name == ".." {
+		return parent, "", errors.New("Azure index location must include an index name")
+	}
+	if err := azure.ValidateLocation(&parent); err != nil {
+		return parent, "", err
+	}
+	if strings.HasSuffix(parent.Path, "/") {
+		name = "/" + name
+	}
+	return parent, name, nil
 }
 
 func storeCaibxFile(idx desync.Index, location string, cmdOpt cmdStoreOptions) error {
@@ -340,8 +367,8 @@ func writableIndexStore(location string, cmdOpt cmdStoreOptions) (desync.IndexWr
 
 // Parse a single store URL or path and return an initialized instance of it
 func indexStoreFromLocation(location string, cmdOpt cmdStoreOptions) (desync.IndexStore, string, error) {
-	if isAzureLocation(location) {
-		return nil, "", errors.New("index storage is not yet supported by Azure Blob stores")
+	if err := validateAzureStoreLocation(location); err != nil {
+		return nil, "", err
 	}
 	loc, err := url.Parse(location)
 	if err != nil {
@@ -352,6 +379,12 @@ func indexStoreFromLocation(location string, cmdOpt cmdStoreOptions) (desync.Ind
 	// Remove file name from url path
 	p := *loc
 	p.Path = path.Dir(p.Path)
+	if loc.Scheme == "azure+https" {
+		p, indexName, err = splitAzureIndexLocation(loc)
+		if err != nil {
+			return nil, "", err
+		}
+	}
 
 	// Get any store options from the config if present and overwrite with settings from
 	// the command line. To do that it's necessary to get the base string so it can be looked
@@ -421,6 +454,15 @@ func indexStoreFromLocation(location string, cmdOpt cmdStoreOptions) (desync.Ind
 		}
 	case "gs":
 		s, err = gcs.NewIndexStore(&p, opt)
+		if err != nil {
+			return nil, "", err
+		}
+	case "azure+https":
+		sasToken := os.Getenv("DESYNC_AZURE_SAS_TOKEN")
+		if sasToken == "" {
+			return nil, "", errors.New("DESYNC_AZURE_SAS_TOKEN is required for Azure Blob Storage")
+		}
+		s, err = azure.NewIndexStore(&p, sasToken, opt)
 		if err != nil {
 			return nil, "", err
 		}
