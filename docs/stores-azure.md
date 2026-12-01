@@ -15,8 +15,15 @@ currently accepts the token explicitly; it does not read environment variables.
 
 The backend can read, write, and check chunks. It uses the same chunk layout,
 compression, encryption, and verification options as other object stores. CLI
-integration, remote indexes, pruning, and retry integration are not yet
-available.
+integration, remote indexes, and pruning are not yet available.
+
+Chunk reads, writes, and existence checks use `error-retry` and
+`error-retry-base-interval`. Transient request failures, interrupted reads,
+and invalid chunks are retried; missing blobs and authorization failures are
+not. Each attempt has its own `timeout`, including the response body. The retry
+delay increases linearly and respects Azure retry-after headers when they
+request a longer wait. SDK retries are disabled so the configured retry count
+is the total number of retries.
 
 A service SAS linked to a stored access policy can be used for long-lived fleet
 deployments. Use a container-scoped, read-only SAS for download clients and

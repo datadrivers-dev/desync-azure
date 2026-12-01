@@ -74,7 +74,12 @@ func (f *fakeBlobs) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func newTestStore(t *testing.T, opt desync.StoreOptions) (Store, *fakeBlobs) {
 	t.Helper()
 	fake := &fakeBlobs{objects: make(map[string][]byte)}
-	server := httptest.NewTLSServer(fake)
+	return newTestStoreWithHandler(t, fake, opt), fake
+}
+
+func newTestStoreWithHandler(t *testing.T, handler http.Handler, opt desync.StoreOptions) Store {
+	t.Helper()
+	server := httptest.NewTLSServer(handler)
 	t.Cleanup(server.Close)
 	endpoint, err := url.Parse(server.URL)
 	require.NoError(t, err)
@@ -84,7 +89,7 @@ func newTestStore(t *testing.T, opt desync.StoreOptions) (Store, *fakeBlobs) {
 	store, err := NewStore(endpoint, testSAS, opt)
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, store.Close()) })
-	return store, fake
+	return store
 }
 
 func TestStoreChunkRoundTrip(t *testing.T) {

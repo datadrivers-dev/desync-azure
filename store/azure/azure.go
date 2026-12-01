@@ -4,13 +4,17 @@ package azure
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
@@ -133,7 +137,7 @@ func NewStore(location *url.URL, sasToken string, opt desync.StoreOptions) (Stor
 	options := &container.ClientOptions{
 		ClientOptions: policy.ClientOptions{
 			Transport: &http.Client{Transport: transport},
-			// Retry integration with StoreOptions is implemented separately.
+			// The store retries whole operations, including reading and validation.
 			Retry: policy.RetryOptions{MaxRetries: -1},
 		},
 	}
@@ -160,35 +164,49 @@ func (s Store) nameFromID(id desync.ChunkID) string {
 
 // GetChunk downloads and validates a chunk.
 func (s Store) GetChunk(id desync.ChunkID) (*desync.Chunk, error) {
-	ctx, cancel := s.opt.ContextWithTimeout(context.Background())
-	defer cancel()
-	response, err := s.client.NewBlobClient(s.nameFromID(id)).DownloadStream(ctx, nil)
-	if bloberror.HasCode(err, bloberror.BlobNotFound) {
-		return nil, desync.ChunkMissing{ID: id}
-	}
+	var chunk *desync.Chunk
+	err := s.retry(func(ctx context.Context) error {
+		response, err := s.client.NewBlobClient(s.nameFromID(id)).DownloadStream(ctx, nil)
+		if isMissingBlob(err) {
+			return desync.ChunkMissing{ID: id}
+		}
+		if err != nil {
+			return err
+		}
+		defer response.Body.Close()
+		data, err := io.ReadAll(response.Body)
+		if err != nil {
+			return chunkReadError{err}
+		}
+		chunk, err = desync.NewChunkFromStorage(id, data, s.converters, s.opt.SkipVerify)
+		return err
+	})
 	if err != nil {
+		var missing desync.ChunkMissing
+		var invalid desync.ChunkInvalid
+		if errors.As(err, &missing) || errors.As(err, &invalid) {
+			return nil, err
+		}
 		return nil, requestError("download chunk", err)
 	}
-	defer response.Body.Close()
-	data, err := io.ReadAll(response.Body)
-	if err != nil {
-		return nil, requestError("read chunk body", err)
-	}
-	return desync.NewChunkFromStorage(id, data, s.converters, s.opt.SkipVerify)
+	return chunk, nil
 }
 
 // HasChunk reports whether a chunk exists, without treating other errors as misses.
 func (s Store) HasChunk(id desync.ChunkID) (bool, error) {
-	ctx, cancel := s.opt.ContextWithTimeout(context.Background())
-	defer cancel()
-	_, err := s.client.NewBlobClient(s.nameFromID(id)).GetProperties(ctx, nil)
-	if bloberror.HasCode(err, bloberror.BlobNotFound) {
-		return false, nil
-	}
+	present := false
+	err := s.retry(func(ctx context.Context) error {
+		_, err := s.client.NewBlobClient(s.nameFromID(id)).GetProperties(ctx, nil)
+		if isMissingBlob(err) {
+			return nil
+		}
+		present = err == nil
+		return err
+	})
 	if err != nil {
 		return false, requestError("check chunk", err)
 	}
-	return true, nil
+	return present, nil
 }
 
 // StoreChunk writes a chunk, replacing any existing blob with the same name.
@@ -197,13 +215,100 @@ func (s Store) StoreChunk(chunk *desync.Chunk) error {
 	if err != nil {
 		return err
 	}
-	ctx, cancel := s.opt.ContextWithTimeout(context.Background())
-	defer cancel()
-	_, err = s.client.NewBlockBlobClient(s.nameFromID(chunk.ID())).Upload(ctx, streaming.NopCloser(bytes.NewReader(data)), nil)
+	err = s.retry(func(ctx context.Context) error {
+		_, err := s.client.NewBlockBlobClient(s.nameFromID(chunk.ID())).Upload(ctx, streaming.NopCloser(bytes.NewReader(data)), nil)
+		return err
+	})
 	if err != nil {
 		return requestError("upload chunk", err)
 	}
 	return nil
+}
+
+func isMissingBlob(err error) bool {
+	var response *azcore.ResponseError
+	return errors.As(err, &response) && response.StatusCode == http.StatusNotFound &&
+		bloberror.HasCode(err, bloberror.BlobNotFound)
+}
+
+// chunkReadError marks failures while consuming a response body as retryable.
+type chunkReadError struct{ error }
+
+func (e chunkReadError) Unwrap() error { return e.error }
+
+func (s Store) retry(operation func(context.Context) error) error {
+	for attempt := 0; ; attempt++ {
+		ctx, cancel := s.opt.ContextWithTimeout(context.Background())
+		err := operation(ctx)
+		cancel()
+		if err == nil || attempt >= s.opt.ErrorRetry || !retryable(err) {
+			return err
+		}
+		time.Sleep(retryDelay(err, attempt+1, s.opt.ErrorRetryBaseInterval, time.Now()))
+	}
+}
+
+func retryable(err error) bool {
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
+	var certErr *tls.CertificateVerificationError
+	if errors.As(err, &certErr) {
+		return false
+	}
+	var response *azcore.ResponseError
+	if errors.As(err, &response) {
+		return response.StatusCode == http.StatusRequestTimeout ||
+			response.StatusCode == http.StatusTooManyRequests || response.StatusCode >= 500 && response.StatusCode <= 599
+	}
+	var invalid desync.ChunkInvalid
+	var readErr chunkReadError
+	var urlErr *url.Error
+	var netErr net.Error
+	return errors.As(err, &invalid) || errors.As(err, &readErr) ||
+		errors.As(err, &urlErr) || errors.As(err, &netErr) ||
+		errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+}
+
+func retryDelay(err error, attempt int, base time.Duration, now time.Time) time.Duration {
+	var delay time.Duration
+	if base > 0 {
+		if int64(attempt) > math.MaxInt64/int64(base) {
+			delay = time.Duration(math.MaxInt64)
+		} else {
+			delay = time.Duration(attempt) * base
+		}
+	}
+	var response *azcore.ResponseError
+	if !errors.As(err, &response) || response.RawResponse == nil {
+		return delay
+	}
+	headers := response.RawResponse.Header
+	for _, spec := range []struct {
+		name string
+		unit time.Duration
+	}{
+		{"Retry-After-Ms", time.Millisecond},
+		{"X-Ms-Retry-After-Ms", time.Millisecond},
+		{"Retry-After", time.Second},
+	} {
+		value := headers.Get(spec.name)
+		if value == "" {
+			continue
+		}
+		if n, parseErr := strconv.ParseInt(value, 10, 64); n > 0 && (parseErr == nil || errors.Is(parseErr, strconv.ErrRange)) {
+			if n > math.MaxInt64/int64(spec.unit) {
+				return time.Duration(math.MaxInt64)
+			}
+			return max(delay, time.Duration(n)*spec.unit)
+		}
+		if spec.name == "Retry-After" {
+			if date, parseErr := http.ParseTime(value); parseErr == nil && date.After(now) {
+				return max(delay, date.Sub(now))
+			}
+		}
+	}
+	return delay
 }
 
 // requestError omits URLs and response bodies, which may contain the SAS.
@@ -227,6 +332,10 @@ func requestError(operation string, err error) error {
 	case errors.Is(err, io.ErrUnexpectedEOF):
 		return fmt.Errorf("%s: %w", operation, io.ErrUnexpectedEOF)
 	default:
+		var certErr *tls.CertificateVerificationError
+		if errors.As(err, &certErr) {
+			return fmt.Errorf("%s: Azure Blob TLS certificate verification failed", operation)
+		}
 		var dnsErr *net.DNSError
 		if errors.As(err, &dnsErr) {
 			return fmt.Errorf("%s: Azure Blob DNS lookup failed", operation)
