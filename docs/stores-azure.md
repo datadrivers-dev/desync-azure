@@ -13,6 +13,11 @@ token supplied separately in `DESYNC_AZURE_SAS_TOKEN`, with or without a leading
 `?`. Do not put credentials in the location URL. The Azure backend constructor
 currently accepts the token explicitly; it does not read environment variables.
 
+The backend can read, write, and check chunks. It uses the same chunk layout,
+compression, encryption, and verification options as other object stores. CLI
+integration, remote indexes, pruning, and retry integration are not yet
+available.
+
 A service SAS linked to a stored access policy can be used for long-lived fleet
 deployments. Use a container-scoped, read-only SAS for download clients and
 separate write credentials for publishers. SAS tokens are bearer credentials:
