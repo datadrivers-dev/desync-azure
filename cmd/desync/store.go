@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/folbricht/desync"
+	"github.com/folbricht/desync/store/azure"
 	"github.com/folbricht/desync/store/gcs"
 	"github.com/folbricht/desync/store/oci"
 	"github.com/folbricht/desync/store/s3"
@@ -102,6 +103,9 @@ func WritableStore(location string, cmdOpt cmdStoreOptions) (desync.WriteStore, 
 // storeOptionsFor returns the options for the store at a location, those from
 // the config with the ones given on the command line applied on top.
 func storeOptionsFor(location string, cmdOpt cmdStoreOptions) (desync.StoreOptions, error) {
+	if err := validateAzureStoreLocation(location); err != nil {
+		return desync.StoreOptions{}, err
+	}
 	configOptions, err := cfg.GetStoreOptionsFor(location)
 	if err != nil {
 		return desync.StoreOptions{}, err
@@ -156,7 +160,7 @@ func isRemoteLocation(location string) bool {
 		return false
 	}
 	switch loc.Scheme {
-	case "ssh", "sftp", "http", "https", "s3+http", "s3+https", "gs", "oci+https", "oci+http":
+	case "ssh", "sftp", "http", "https", "s3+http", "s3+https", "gs", "oci+https", "oci+http", "azure+https":
 		return true
 	}
 	return false
@@ -164,6 +168,9 @@ func isRemoteLocation(location string) bool {
 
 // Parse a single store URL or path and return an initialized instance of it
 func storeFromLocation(location string, cmdOpt cmdStoreOptions) (desync.Store, error) {
+	if err := validateAzureStoreLocation(location); err != nil {
+		return nil, err
+	}
 	loc, err := url.Parse(location)
 	if err != nil {
 		return nil, fmt.Errorf("unable to parse store location %s : %s", location, err)
@@ -213,6 +220,15 @@ func storeFromLocation(location string, cmdOpt cmdStoreOptions) (desync.Store, e
 		if err != nil {
 			return nil, err
 		}
+	case "azure+https":
+		sasToken := os.Getenv("DESYNC_AZURE_SAS_TOKEN")
+		if sasToken == "" {
+			return nil, errors.New("DESYNC_AZURE_SAS_TOKEN is required for Azure Blob Storage")
+		}
+		s, err = azure.NewStore(loc, sasToken, opt)
+		if err != nil {
+			return nil, err
+		}
 	case "oci+https", "oci+http":
 		creds, err := cfg.GetOCICredentialsFor(loc)
 		if err != nil {
@@ -240,6 +256,29 @@ func storeFromLocation(location string, cmdOpt cmdStoreOptions) (desync.Store, e
 	return s, nil
 }
 
+func isAzureLocation(location string) bool {
+	lower := strings.ToLower(location)
+	return strings.HasPrefix(lower, "azure+https:") || strings.HasPrefix(lower, "azure+http:")
+}
+
+// Reject credentials before config lookup or URL parse errors can include them.
+func validateAzureStoreLocation(location string) error {
+	if !isAzureLocation(location) {
+		return nil
+	}
+	loc, err := url.Parse(location)
+	if err != nil {
+		return errors.New("invalid Azure store location")
+	}
+	if loc.Scheme != "azure+https" {
+		return errors.New("Azure store locations must use azure+https")
+	}
+	if loc.User != nil || loc.RawQuery != "" || loc.ForceQuery || loc.Fragment != "" {
+		return errors.New("Azure store location must not contain credentials, a query, or a fragment")
+	}
+	return nil
+}
+
 func readCaibxFile(location string, cmdOpt cmdStoreOptions) (c desync.Index, err error) {
 	is, indexName, err := indexStoreFromLocation(location, cmdOpt)
 	if err != nil {
@@ -258,6 +297,9 @@ func readCaibxFile(location string, cmdOpt cmdStoreOptions) (c desync.Index, err
 // their last step, after chunking and uploading, so a name the destination
 // can't represent is worth catching before all that work rather than after.
 func validateIndexLocation(location string) error {
+	if isAzureLocation(location) {
+		return errors.New("index storage is not yet supported by Azure Blob stores")
+	}
 	loc, err := url.Parse(location)
 	if err != nil {
 		// Nothing here can name an index store, opening the location will
@@ -298,6 +340,9 @@ func writableIndexStore(location string, cmdOpt cmdStoreOptions) (desync.IndexWr
 
 // Parse a single store URL or path and return an initialized instance of it
 func indexStoreFromLocation(location string, cmdOpt cmdStoreOptions) (desync.IndexStore, string, error) {
+	if isAzureLocation(location) {
+		return nil, "", errors.New("index storage is not yet supported by Azure Blob stores")
+	}
 	loc, err := url.Parse(location)
 	if err != nil {
 		return nil, "", fmt.Errorf("unable to parse store location %s : %s", location, err)

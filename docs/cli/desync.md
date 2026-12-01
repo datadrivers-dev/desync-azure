@@ -14,6 +14,7 @@ Store locations, used with options like -s/--store and -c/--cache, can be:
   http(s)://host/path/        chunk/index server (see chunk-server command)
   s3+http(s)://host/bucket    S3-compatible object store
   gs://bucket/prefix          Google Cloud Storage bucket
+  azure+https://host/container/prefix  Azure Blob chunk store
   sftp://user@host/path       SFTP store
   ssh://user@host/path        casync protocol over SSH (read-only)
 
