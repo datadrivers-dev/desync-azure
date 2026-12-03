@@ -7,7 +7,7 @@
 | Read chunks | yes | yes | yes | yes | yes | yes | yes | yes |
 | Write chunks | yes | yes | yes | yes | yes | no | yes | yes |
 | Use as cache | yes | yes | yes | yes | yes | no | yes | yes |
-| Prune | yes | yes | yes | no | yes | no | yes | no |
+| Prune | yes | yes | yes | no | yes | no | yes | yes |
 | Verify | yes | no | no | no | no | no | no | no |
 | Store indexes | yes | yes | yes | yes | yes | no | yes | yes |
 

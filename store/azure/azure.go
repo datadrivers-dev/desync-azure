@@ -25,6 +25,7 @@ import (
 )
 
 var _ desync.WriteStore = Store{}
+var _ desync.PruneStore = Store{}
 
 // StoreBase holds the connection shared by Azure chunk and index stores.
 type StoreBase struct {
@@ -265,17 +266,30 @@ func (s StoreBase) retry(operation func(context.Context) error) error {
 }
 
 func (s StoreBase) retryWithContext(operation func(context.Context) error) (context.CancelFunc, error) {
+	return s.retryWithParent(context.Background(), operation)
+}
+
+func (s StoreBase) retryWithParent(parent context.Context, operation func(context.Context) error) (context.CancelFunc, error) {
 	for attempt := 0; ; attempt++ {
-		ctx, cancel := s.opt.ContextWithTimeout(context.Background())
+		ctx, cancel := s.opt.ContextWithTimeout(parent)
 		err := operation(ctx)
 		if err == nil {
 			return cancel, nil
 		}
 		cancel()
+		if parent.Err() != nil {
+			return nil, parent.Err()
+		}
 		if attempt >= s.opt.ErrorRetry || !retryable(err) {
 			return nil, err
 		}
-		time.Sleep(retryDelay(err, attempt+1, s.opt.ErrorRetryBaseInterval, time.Now()))
+		timer := time.NewTimer(retryDelay(err, attempt+1, s.opt.ErrorRetryBaseInterval, time.Now()))
+		select {
+		case <-timer.C:
+		case <-parent.Done():
+			timer.Stop()
+			return nil, parent.Err()
+		}
 	}
 }
 

@@ -1,12 +1,15 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/xml"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -132,6 +135,25 @@ func (f *fakeAzureChunks) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
+	if r.Method == http.MethodGet && r.URL.Query().Get("comp") == "list" {
+		prefix := r.URL.Query().Get("prefix")
+		var names []string
+		for name := range f.objects {
+			name = strings.TrimPrefix(name, "/updates/")
+			if strings.HasPrefix(name, prefix) {
+				names = append(names, name)
+			}
+		}
+		sort.Strings(names)
+		_, _ = io.WriteString(w, "<EnumerationResults><Blobs>")
+		for _, name := range names {
+			_, _ = io.WriteString(w, "<Blob><Name>")
+			_ = xml.EscapeText(w, []byte(name))
+			_, _ = io.WriteString(w, "</Name></Blob>")
+		}
+		_, _ = io.WriteString(w, "</Blobs><NextMarker></NextMarker></EnumerationResults>")
+		return
+	}
 	switch r.Method {
 	case http.MethodHead, http.MethodGet:
 		data, found := f.objects[r.URL.Path]
@@ -152,9 +174,77 @@ func (f *fakeAzureChunks) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		f.objects[r.URL.Path] = data
 		w.WriteHeader(http.StatusCreated)
+	case http.MethodDelete:
+		if _, found := f.objects[r.URL.Path]; !found {
+			w.Header().Set("x-ms-error-code", "BlobNotFound")
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		delete(f.objects, r.URL.Path)
+		w.WriteHeader(http.StatusAccepted)
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)
 	}
+}
+
+func TestAzureCLIPruneWithRemoteIndex(t *testing.T) {
+	oldCfg := cfg
+	cfg = Config{}
+	t.Cleanup(func() { cfg = oldCfg })
+	t.Setenv("DESYNC_AZURE_SAS_TOKEN", fakeAzureSAS)
+	indexFile, err := os.Open(filepath.Join("testdata", "blob1.caibx"))
+	require.NoError(t, err)
+	idx, err := desync.IndexFromReader(indexFile)
+	require.NoError(t, err)
+	require.NoError(t, indexFile.Close())
+	require.GreaterOrEqual(t, len(idx.Chunks), 2)
+	keep := idx.Chunks[0].ID.String()
+	keep2 := idx.Chunks[1].ID.String()
+	second := idx
+	idx.Chunks = idx.Chunks[:1]
+	second.Chunks = second.Chunks[1:2]
+	var firstData, secondData bytes.Buffer
+	_, err = idx.WriteTo(&firstData)
+	require.NoError(t, err)
+	_, err = second.WriteTo(&secondData)
+	require.NoError(t, err)
+	remove := desync.NewChunk([]byte("unreferenced")).ID().String()
+	keepPath := "/updates/chunks/" + keep[:4] + "/" + keep + ".cacnk"
+	keepPath2 := "/updates/chunks/" + keep2[:4] + "/" + keep2 + ".cacnk"
+	removePath := "/updates/chunks/" + remove[:4] + "/" + remove + ".cacnk"
+	indexPath := "/updates/indexes/current.caidx"
+	indexPath2 := "/updates/indexes/previous.caidx"
+	fake := &fakeAzureChunks{objects: map[string][]byte{
+		keepPath: []byte("keep"), keepPath2: []byte("keep"), removePath: []byte("remove"),
+		indexPath: firstData.Bytes(), indexPath2: secondData.Bytes(),
+	}}
+	server := httptest.NewTLSServer(fake)
+	t.Cleanup(server.Close)
+	base := "azure+https" + strings.TrimPrefix(server.URL, "https") + "/updates"
+
+	cmd := newPruneCommand(context.Background())
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(io.Discard)
+	cmd.SetArgs([]string{"-s", base + "/chunks", "--trust-insecure", "--error-retry", "0", "--yes", base + "/indexes/current.caidx", base + "/indexes/missing.caidx"})
+	_, err = cmd.ExecuteC()
+	require.Error(t, err)
+	fake.mu.Lock()
+	assert.Contains(t, fake.objects, removePath)
+	fake.mu.Unlock()
+
+	cmd = newPruneCommand(context.Background())
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(io.Discard)
+	cmd.SetArgs([]string{"-s", base + "/chunks", "--trust-insecure", "--error-retry", "0", "--yes", base + "/indexes/current.caidx", base + "/indexes/previous.caidx"})
+	_, err = cmd.ExecuteC()
+	require.NoError(t, err)
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	assert.Contains(t, fake.objects, keepPath)
+	assert.Contains(t, fake.objects, keepPath2)
+	assert.Contains(t, fake.objects, indexPath)
+	assert.Contains(t, fake.objects, indexPath2)
+	assert.NotContains(t, fake.objects, removePath)
 }
 
 func TestAzureCLIPublishExtractAndCache(t *testing.T) {
